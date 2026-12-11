@@ -13,6 +13,7 @@ if sys.platform == "win32":
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 import duckdb
+from bucket_data import get_bucket_parquet_urls
 
 def sanitize_value(val):
     if val is None:
@@ -36,7 +37,8 @@ def fetch_data_direct(number: str):
         return None
 
     hf_token = os.getenv("HF_TOKEN", "").strip()
-    hf_dataset = os.getenv("HF_DATASET", "MRSHREY197/hitek-3digit-rah").strip()
+    hf_bucket = os.getenv("HF_BUCKET", "lastwarning/850M-India-data-bucket").strip()
+    hf_dataset = os.getenv("HF_DATASET", "").strip()
 
     # 3-digit shard routing (e.g., 027 for numbers ending in 027)
     shard_id = number[-3:]
@@ -66,10 +68,35 @@ def fetch_data_direct(number: str):
             print(f"[WARN] HF Secret setting error: {err}")
 
     try:
+        # Use the bucket by default. HF_DATASET can override it with the legacy 3-digit dataset.
+        if hf_dataset:
+            primary_url = f"https://huggingface.co/datasets/{hf_dataset}/resolve/main/main_shard_{shard_id}.parquet"
+            alt_url = f"https://huggingface.co/datasets/{hf_dataset}/resolve/main/alt_shard_{shard_id}.parquet"
+        else:
+            try:
+                bucket_urls = get_bucket_parquet_urls(hf_bucket, hf_token)
+                if not bucket_urls:
+                    print("[ERROR] No parquet files found in the Hugging Face bucket")
+                    return None
+                primary_url = bucket_urls
+                alt_url = bucket_urls
+            except Exception as bucket_error:
+                print(f"[ERROR] Could not access Hugging Face bucket: {bucket_error}")
+                return None
+
+        def read_source(source):
+            if isinstance(source, list):
+                escaped = [item.replace("'", "''") for item in source]
+                return "[" + ", ".join(f"'{item}'" for item in escaped) + "]"
+            return "'" + source.replace("'", "''") + "'"
+
+        main_source = read_source(primary_url)
+        alt_source = read_source(alt_url)
+
         # 1. Main Shard
         query_main = f"""
             SELECT mobile, name, fname, address, alt, circle, id, email 
-            FROM read_parquet('{primary_url}') 
+            FROM read_parquet({main_source}) 
             WHERE TRIM(mobile) = '{number}' OR mobile IN ('{number}', ' {number} ')
         """
         rel_main = con.execute(query_main)
@@ -82,7 +109,7 @@ def fetch_data_direct(number: str):
         # 2. Alt Shard
         query_alt = f"""
             SELECT mobile, name, fname, address, alt, circle, id, email 
-            FROM read_parquet('{alt_url}') 
+            FROM read_parquet({alt_source})
             WHERE TRIM(alt) = '{number}' OR alt IN ('{number}', ' {number} ')
         """
         rel_alt = con.execute(query_alt)

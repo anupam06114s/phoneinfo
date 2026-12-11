@@ -5,6 +5,7 @@ import os
 import math
 import duckdb
 from dotenv import load_dotenv
+from bucket_data import get_bucket_parquet_urls
 
 load_dotenv()
 
@@ -21,7 +22,8 @@ con.execute("INSTALL httpfs;")
 con.execute("LOAD httpfs;")
 
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
-HF_DATASET = os.getenv("HF_DATASET", "MRSHREY197/hitek-3digit-rah").strip()
+HF_BUCKET = os.getenv("HF_BUCKET", "lastwarning/850M-India-data-bucket").strip()
+HF_DATASET = os.getenv("HF_DATASET", "").strip()
 
 if HF_TOKEN:
     try:
@@ -130,17 +132,23 @@ def sanitize_value(val):
         return cleaned if cleaned else None
     return str(val)
 
-def query_parquet_shard(url: str, filter_col: str, number: str):
-    """Query a single parquet shard using low memory fetchall and return cleaned list of dicts."""
+def query_parquet_shard(url: str | list[str], filter_col: str, number: str):
+    """Query a parquet URL or a list of bucket URLs and return cleaned records."""
+    if isinstance(url, list):
+        escaped_urls = [item.replace("'", "''") for item in url]
+        source = "[" + ", ".join(f"'{item}'" for item in escaped_urls) + "]"
+    else:
+        source = "'" + url.replace("'", "''") + "'"
+
     query = f"""
-        SELECT mobile, name, fname, address, alt, circle, id, email 
-        FROM read_parquet('{url}') 
+        SELECT mobile, name, fname, address, alt, circle, id, email
+        FROM read_parquet({source})
         WHERE TRIM({filter_col}) = '{number}' OR {filter_col} IN ('{number}', ' {number} ')
     """
     rel = con.execute(query)
     cols = [d[0] for d in rel.description]
     rows = rel.fetchall()
-    
+
     result = []
     for row in rows:
         row_dict = {}
@@ -195,15 +203,30 @@ def fetch_data(Number: str = Query(None)):
     # 3-digit shard routing (e.g. 027 for numbers ending in 027)
     shard_id = clean_number[-3:]
     
-    primary_url = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/main/main_shard_{shard_id}.parquet"
-    alt_url = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/main/alt_shard_{shard_id}.parquet"
-    
+    if HF_DATASET:
+        main_source = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/main/main_shard_{shard_id}.parquet"
+        alt_source = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/main/alt_shard_{shard_id}.parquet"
+    else:
+        try:
+            bucket_urls = get_bucket_parquet_urls(HF_BUCKET, HF_TOKEN)
+            if not bucket_urls:
+                raise RuntimeError("No parquet files found in the Hugging Face bucket")
+            main_source = bucket_urls
+            alt_source = bucket_urls
+        except Exception as bucket_error:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "status": "error",
+                    "message": f"Could not access Hugging Face bucket: {str(bucket_error)}",
+                    "Developer": "@anupam"
+                }
+            )
+
     try:
-        # 1. Query Main Shard
-        main_records = query_parquet_shard(primary_url, "mobile", clean_number)
-        
-        # 2. Query Alt Shard
-        alt_records = query_parquet_shard(alt_url, "alt", clean_number)
+        # Query the main mobile column and alternate mobile column.
+        main_records = query_parquet_shard(main_source, "mobile", clean_number)
+        alt_records = query_parquet_shard(alt_source, "alt", clean_number)
         
         if not main_records and not alt_records:
             return JSONResponse(
