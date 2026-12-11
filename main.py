@@ -140,23 +140,35 @@ def sanitize_value(val):
 
 def query_parquet_records(url: str | list[str], number: str):
     """Scan parquet sources once and split matches into primary and alternate records."""
-    if isinstance(url, list):
-        escaped_urls = [item.replace("'", "''") for item in url]
-        source = "[" + ", ".join(f"'{item}'" for item in escaped_urls) + "]"
-    else:
-        source = "'" + url.replace("'", "''") + "'"
+    def read_source(source_url):
+        escaped = source_url.replace("'", "''")
+        return f"'{escaped}'"
 
-    query = f"""
+    query_template = """
         SELECT mobile, name, fname, address, alt, circle, id, email
         FROM read_parquet({source})
-        WHERE mobile IN (?, ?, ?, ?) OR alt IN (?, ?, ?, ?)
+        WHERE TRIM(CAST(mobile AS VARCHAR)) IN (?, ?, ?, ?)
+           OR TRIM(CAST(alt AS VARCHAR)) IN (?, ?, ?, ?)
     """
     padded_numbers = (number, f" {number}", f"{number} ", f" {number} ")
     parameters = padded_numbers + padded_numbers
-    with query_lock:
-        rel = con.execute(query, parameters)
-        cols = [d[0] for d in rel.description]
-        rows = rel.fetchall()
+
+    sources = url if isinstance(url, list) else [url]
+    rows = []
+    cols = ["mobile", "name", "fname", "address", "alt", "circle", "id", "email"]
+    last_error = None
+    for source_url in dict.fromkeys(sources):
+        query = query_template.format(source=read_source(source_url))
+        try:
+            with query_lock:
+                rel = con.execute(query, parameters)
+                cols = [d[0] for d in rel.description]
+                rows.extend(rel.fetchall())
+        except Exception as err:
+            last_error = err
+            continue
+    if not rows and last_error is not None:
+        raise last_error
 
     main_records = []
     alt_records = []

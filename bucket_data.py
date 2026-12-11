@@ -30,9 +30,10 @@ def get_bucket_parquet_urls(bucket: str, token: str = "", parquet_file: str = "u
         # Fall back to all parquet files when the configured name is not present.
         return [fs.url(path) for path in sorted(all_paths)]
 
-    # Listing can fail transiently. In that case use the direct bucket resolve URL
-    # for the configured file instead of failing before DuckDB can try it.
+    # Listing can fail transiently. Try both layouts used by Hugging Face buckets.
+    bucket_slug = quote(bucket, safe="/")
+    file_slug = quote(parquet_file, safe="/")
     return [
-        f"https://huggingface.co/buckets/{quote(bucket, safe='/')}/resolve/"
-        f"{quote(parquet_file, safe='/')}"
+        f"https://huggingface.co/buckets/{bucket_slug}/resolve/data/{file_slug}",
+        f"https://huggingface.co/buckets/{bucket_slug}/resolve/{file_slug}",
     ]

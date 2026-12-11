@@ -91,35 +91,37 @@ def fetch_data_direct(number: str):
                 print(f"[ERROR] Could not access Hugging Face bucket: {bucket_error}")
                 return None
 
-        def read_source(source):
-            if isinstance(source, list):
-                escaped = [item.replace("'", "''") for item in source]
-                return "[" + ", ".join(f"'{item}'" for item in escaped) + "]"
-            return "'" + source.replace("'", "''") + "'"
-
         sources = []
         for source in (primary_url, alt_url):
             sources.extend(source if isinstance(source, list) else [source])
         sources = list(dict.fromkeys(sources))
-        parquet_source = read_source(sources)
-
-        # Combine both filters so each parquet source is scanned only once.
-        query = f"""
-            SELECT mobile, name, fname, address, alt, circle, id, email
-            FROM read_parquet({parquet_source})
-            WHERE mobile IN (?, ?, ?, ?) OR alt IN (?, ?, ?, ?)
-        """
         padded_numbers = (number, f" {number}", f"{number} ", f" {number} ")
-        rel = con.execute(query, padded_numbers + padded_numbers)
-        cols = [d[0] for d in rel.description]
         main_records = []
         alt_records = []
-        for row in rel.fetchall():
-            record = {col: sanitize_value(value) for col, value in zip(cols, row)}
-            if record["mobile"] == number:
-                main_records.append(record)
-            if record["alt"] == number:
-                alt_records.append(record)
+        last_error = None
+        for source in sources:
+            escaped = source.replace("'", "''")
+            query = f"""
+                SELECT mobile, name, fname, address, alt, circle, id, email
+                FROM read_parquet('{escaped}')
+                WHERE TRIM(CAST(mobile AS VARCHAR)) IN (?, ?, ?, ?)
+                   OR TRIM(CAST(alt AS VARCHAR)) IN (?, ?, ?, ?)
+            """
+            try:
+                rel = con.execute(query, padded_numbers + padded_numbers)
+                cols = [d[0] for d in rel.description]
+                for row in rel.fetchall():
+                    record = {col: sanitize_value(value) for col, value in zip(cols, row)}
+                    if record["mobile"] == number:
+                        main_records.append(record)
+                    if record["alt"] == number:
+                        alt_records.append(record)
+            except Exception as err:
+                last_error = err
+                continue
+
+        if not main_records and not alt_records and last_error is not None:
+            raise last_error
 
         if not main_records and not alt_records:
             result = {
