@@ -29,7 +29,7 @@ def sanitize_value(val):
 
 def fetch_data_direct(number: str):
     """
-    Directly query Hugging Face 3-digit parquet shards using DuckDB without running local server.
+    Query a Hugging Face bucket parquet file or a legacy 3-digit dataset directly.
     """
     number = str(number).strip()
     if not number.isdigit() or len(number) < 10 or len(number) > 15:
@@ -37,7 +37,8 @@ def fetch_data_direct(number: str):
         return None
 
     hf_token = os.getenv("HF_TOKEN", "").strip()
-    hf_bucket = os.getenv("HF_BUCKET", "lastwarning/850M-India-data-bucket").strip()
+    hf_bucket = os.getenv("HF_BUCKET", "lastwarning/hardhackar009").strip()
+    hf_file = os.getenv("HF_FILE", "users_data.parquet").strip()
     hf_dataset = os.getenv("HF_DATASET", "").strip()
 
     # 3-digit shard routing (e.g., 027 for numbers ending in 027)
@@ -45,7 +46,10 @@ def fetch_data_direct(number: str):
     primary_url = f"https://huggingface.co/datasets/{hf_dataset}/resolve/main/main_shard_{shard_id}.parquet"
     alt_url = f"https://huggingface.co/datasets/{hf_dataset}/resolve/main/alt_shard_{shard_id}.parquet"
 
-    print(f"[INFO] Searching data for: {number} (Shard: {shard_id})...")
+    if hf_dataset:
+        print(f"[INFO] Searching data for: {number} (Shard: {shard_id})...")
+    else:
+        print(f"[INFO] Searching {hf_bucket}/{hf_file} for: {number}...")
 
     con = duckdb.connect(config={
         'max_memory': '250MB',
@@ -74,7 +78,7 @@ def fetch_data_direct(number: str):
             alt_url = f"https://huggingface.co/datasets/{hf_dataset}/resolve/main/alt_shard_{shard_id}.parquet"
         else:
             try:
-                bucket_urls = get_bucket_parquet_urls(hf_bucket, hf_token)
+                bucket_urls = get_bucket_parquet_urls(hf_bucket, hf_token, hf_file)
                 if not bucket_urls:
                     print("[ERROR] No parquet files found in the Hugging Face bucket")
                     return None
@@ -90,34 +94,29 @@ def fetch_data_direct(number: str):
                 return "[" + ", ".join(f"'{item}'" for item in escaped) + "]"
             return "'" + source.replace("'", "''") + "'"
 
-        main_source = read_source(primary_url)
-        alt_source = read_source(alt_url)
+        sources = []
+        for source in (primary_url, alt_url):
+            sources.extend(source if isinstance(source, list) else [source])
+        sources = list(dict.fromkeys(sources))
+        parquet_source = read_source(sources)
 
-        # 1. Main Shard
-        query_main = f"""
-            SELECT mobile, name, fname, address, alt, circle, id, email 
-            FROM read_parquet({main_source}) 
-            WHERE TRIM(mobile) = '{number}' OR mobile IN ('{number}', ' {number} ')
+        # Combine both filters so each parquet source is scanned only once.
+        query = f"""
+            SELECT mobile, name, fname, address, alt, circle, id, email
+            FROM read_parquet({parquet_source})
+            WHERE mobile IN (?, ?, ?, ?) OR alt IN (?, ?, ?, ?)
         """
-        rel_main = con.execute(query_main)
-        cols_main = [d[0] for d in rel_main.description]
-        main_records = [
-            {col: sanitize_value(v) for col, v in zip(cols_main, row)}
-            for row in rel_main.fetchall()
-        ]
-
-        # 2. Alt Shard
-        query_alt = f"""
-            SELECT mobile, name, fname, address, alt, circle, id, email 
-            FROM read_parquet({alt_source})
-            WHERE TRIM(alt) = '{number}' OR alt IN ('{number}', ' {number} ')
-        """
-        rel_alt = con.execute(query_alt)
-        cols_alt = [d[0] for d in rel_alt.description]
-        alt_records = [
-            {col: sanitize_value(v) for col, v in zip(cols_alt, row)}
-            for row in rel_alt.fetchall()
-        ]
+        padded_numbers = (number, f" {number}", f"{number} ", f" {number} ")
+        rel = con.execute(query, padded_numbers + padded_numbers)
+        cols = [d[0] for d in rel.description]
+        main_records = []
+        alt_records = []
+        for row in rel.fetchall():
+            record = {col: sanitize_value(value) for col, value in zip(cols, row)}
+            if record["mobile"] == number:
+                main_records.append(record)
+            if record["alt"] == number:
+                alt_records.append(record)
 
         if not main_records and not alt_records:
             result = {

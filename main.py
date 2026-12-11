@@ -3,6 +3,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 import os
 import math
+import threading
 import duckdb
 from dotenv import load_dotenv
 from bucket_data import get_bucket_parquet_urls
@@ -20,9 +21,11 @@ con = duckdb.connect(config={
 })
 con.execute("INSTALL httpfs;")
 con.execute("LOAD httpfs;")
+query_lock = threading.Lock()
 
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
-HF_BUCKET = os.getenv("HF_BUCKET", "lastwarning/850M-India-data-bucket").strip()
+HF_BUCKET = os.getenv("HF_BUCKET", "lastwarning/hardhackar009").strip()
+HF_FILE = os.getenv("HF_FILE", "users_data.parquet").strip()
 HF_DATASET = os.getenv("HF_DATASET", "").strip()
 
 if HF_TOKEN:
@@ -132,8 +135,8 @@ def sanitize_value(val):
         return cleaned if cleaned else None
     return str(val)
 
-def query_parquet_shard(url: str | list[str], filter_col: str, number: str):
-    """Query a parquet URL or a list of bucket URLs and return cleaned records."""
+def query_parquet_records(url: str | list[str], number: str):
+    """Scan parquet sources once and split matches into primary and alternate records."""
     if isinstance(url, list):
         escaped_urls = [item.replace("'", "''") for item in url]
         source = "[" + ", ".join(f"'{item}'" for item in escaped_urls) + "]"
@@ -143,19 +146,24 @@ def query_parquet_shard(url: str | list[str], filter_col: str, number: str):
     query = f"""
         SELECT mobile, name, fname, address, alt, circle, id, email
         FROM read_parquet({source})
-        WHERE TRIM({filter_col}) = '{number}' OR {filter_col} IN ('{number}', ' {number} ')
+        WHERE mobile IN (?, ?, ?, ?) OR alt IN (?, ?, ?, ?)
     """
-    rel = con.execute(query)
-    cols = [d[0] for d in rel.description]
-    rows = rel.fetchall()
+    padded_numbers = (number, f" {number}", f"{number} ", f" {number} ")
+    parameters = padded_numbers + padded_numbers
+    with query_lock:
+        rel = con.execute(query, parameters)
+        cols = [d[0] for d in rel.description]
+        rows = rel.fetchall()
 
-    result = []
+    main_records = []
+    alt_records = []
     for row in rows:
-        row_dict = {}
-        for col_name, val in zip(cols, row):
-            row_dict[col_name] = sanitize_value(val)
-        result.append(row_dict)
-    return result
+        record = {col_name: sanitize_value(val) for col_name, val in zip(cols, row)}
+        if record["mobile"] == number:
+            main_records.append(record)
+        if record["alt"] == number:
+            alt_records.append(record)
+    return main_records, alt_records
 
 @app.exception_handler(StarletteHTTPException)
 async def custom_http_exception_handler(request: Request, exc: StarletteHTTPException):
@@ -208,7 +216,7 @@ def fetch_data(Number: str = Query(None)):
         alt_source = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/main/alt_shard_{shard_id}.parquet"
     else:
         try:
-            bucket_urls = get_bucket_parquet_urls(HF_BUCKET, HF_TOKEN)
+            bucket_urls = get_bucket_parquet_urls(HF_BUCKET, HF_TOKEN, HF_FILE)
             if not bucket_urls:
                 raise RuntimeError("No parquet files found in the Hugging Face bucket")
             main_source = bucket_urls
@@ -224,9 +232,11 @@ def fetch_data(Number: str = Query(None)):
             )
 
     try:
-        # Query the main mobile column and alternate mobile column.
-        main_records = query_parquet_shard(main_source, "mobile", clean_number)
-        alt_records = query_parquet_shard(alt_source, "alt", clean_number)
+        sources = []
+        for source in (main_source, alt_source):
+            sources.extend(source if isinstance(source, list) else [source])
+        sources = list(dict.fromkeys(sources))
+        main_records, alt_records = query_parquet_records(sources, clean_number)
         
         if not main_records and not alt_records:
             return JSONResponse(
