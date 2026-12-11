@@ -57,8 +57,11 @@ def fetch_data_direct(number: str):
         'enable_object_cache': 'false',
         'preserve_insertion_order': 'false'
     })
-    con.execute("INSTALL httpfs;")
-    con.execute("LOAD httpfs;")
+    try:
+        con.execute("INSTALL httpfs;")
+        con.execute("LOAD httpfs;")
+    except Exception as err:
+        print(f"[WARN] Could not initialize DuckDB httpfs: {err}")
 
     if hf_token:
         try:

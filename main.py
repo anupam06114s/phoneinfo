@@ -19,8 +19,11 @@ con = duckdb.connect(config={
     'enable_object_cache': 'false',
     'preserve_insertion_order': 'false'
 })
-con.execute("INSTALL httpfs;")
-con.execute("LOAD httpfs;")
+try:
+    con.execute("INSTALL httpfs")
+    con.execute("LOAD httpfs")
+except Exception as err:
+    print(f"[WARN] Could not initialize DuckDB httpfs: {err}")
 query_lock = threading.Lock()
 
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
